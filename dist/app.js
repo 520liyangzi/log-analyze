@@ -352,15 +352,21 @@ async function openEnvironmentManager(){
   catch(error){toast(error.message);}
 }
 async function openCollector() {
+  // Keep the form unavailable until refresh finishes, otherwise a late saved
+  // environment response can overwrite a newly selected manual connection.
+  $('#collectSubmit').disabled=true;
+  $('#collectEnvironment').disabled=true;
   $('#collectDialog').showModal();
   try{
-    await loadCollectorEnvironments(savedUI.collector?.environment||$('#collectEnvironment').value);
+    const preferred=$('#collectEnvironment').options.length>1?$('#collectEnvironment').value:savedUI.collector?.environment||'';
+    await loadCollectorEnvironments(preferred);
     const capability=await api('/api/collector/capability');
     $('#collectorCapability').textContent=capability.available
       ? `${capability.script} 已就绪；下载后扫描目录，确认范围后可免建索引直接搜索。`
       : capability.reason;
     $('#collectSubmit').disabled=!capability.available;
   }catch(error){$('#collectorCapability').textContent=error.message;$('#collectSubmit').disabled=true;}
+  finally{$('#collectEnvironment').disabled=false;}
 }
 function renderCollection(job){
   lastCollectionJob=job;
