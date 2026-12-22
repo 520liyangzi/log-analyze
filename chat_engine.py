@@ -33,16 +33,17 @@ def tool(name, description, properties, required=()):
 
 STRING = {'type': 'string'}
 INTEGER = {'type': 'integer'}
+LOG_ID = {'type': ['integer', 'string'], 'description': '原样使用搜索结果的 id；直接搜索返回字符串 ID，禁止转成数字。'}
 TOOLS = [
-    tool('search_logs', '搜索本会话日志索引。条件可叠加。流水号按完整字符串匹配。核对总数和分页，不能把第一页当全部。',
+    tool('search_logs', '按日志包模式直接读取文件或查询索引。优先限定 Pod、逻辑文件和时间；条件可叠加。流水号按完整字符串匹配。核对总数和分页，不能把第一页当全部。',
          {**{k: STRING for k in ('q', 'endpoint', 'trace', 'node', 'namespace', 'pod', 'service', 'kind', 'filename',
-                                  'thread', 'thread_id', 'request_key', 'level', 'status', 'start', 'end')},
+                                  'logical_filename', 'thread', 'thread_id', 'request_key', 'level', 'status', 'start', 'end')},
           'page': INTEGER, 'size': INTEGER, 'access_only': {'type': 'boolean'},
           'min_duration': {'type': 'number'}, 'order': {'type': 'string', 'enum': ['time', 'errors_slow']}}),
-    tool('log_context', '读取已命中日志的原文件上下文及堆栈。', {'id': INTEGER, 'radius': INTEGER}, ['id']),
+    tool('log_context', '读取已命中日志的原文件上下文及堆栈。', {'id': LOG_ID, 'radius': INTEGER}, ['id']),
     tool('correlate_logs', '查同 Pod 相邻时间的候选日志；时间/线程接近不是因果证明。',
-         {'id': INTEGER, 'seconds': {'type': 'number'}, 'page': INTEGER, 'kind': STRING}, ['id']),
-    tool('verify_log', '只对关键证据回读原始 ZIP 核验原文；不会重建索引。', {'id': INTEGER}, ['id']),
+         {'id': LOG_ID, 'seconds': {'type': 'number'}, 'page': INTEGER, 'kind': STRING}, ['id']),
+    tool('verify_log', '只对关键证据回读原始 ZIP 核验原文；不会重建索引。', {'id': LOG_ID}, ['id']),
     tool('project_search', '在会话固定 commit 中按字面关键词搜索代码，不切换工作区、不执行项目代码。',
          {'keyword': STRING, 'path': STRING}, ['keyword']),
     tool('project_read', '读取已命中文件的局部代码，单次最多 300 行。',
@@ -60,10 +61,11 @@ def validate_tool(name, args):
     for key, value in args.items():
         rule = schema['properties'][key]
         expected = rule['type']
-        valid = ((expected == 'string' and isinstance(value, str) and len(value) <= 1000)
-                 or (expected == 'integer' and type(value) is int)
-                 or (expected == 'number' and type(value) in (int, float))
-                 or (expected == 'boolean' and type(value) is bool))
+        types = expected if isinstance(expected, list) else [expected]
+        valid = (('string' in types and isinstance(value, str) and len(value) <= 1000)
+                 or ('integer' in types and type(value) is int)
+                 or ('number' in types and type(value) in (int, float))
+                 or ('boolean' in types and type(value) is bool))
         if not valid or ('enum' in rule and value not in rule['enum']):
             raise ValueError('工具参数类型或长度错误：' + key)
 
@@ -267,7 +269,9 @@ class ChatManager:
                 client = ModelClient(config, stop)
                 self.active[identifier] = dict(stop=stop, client=client)
             self.event(identifier, 'user', dict(text=draft['question']))
-            self.event(identifier, 'scope', dict(text='使用已建立的日志索引；代码按固定 commit 只读查询。', task=draft['task']))
+            mode_note = ('按已确认目录直接搜索文件，不建立全文索引' if draft['task']['scope'].get('storage_mode') == 'direct'
+                         else '使用已建立的日志索引')
+            self.event(identifier, 'scope', dict(text=mode_note + '；代码按固定 commit 只读查询。', task=draft['task']))
             # One worker per active session: there is no fixed-size queue. Start
             # while holding the lifecycle lock so close() cannot miss a worker.
             worker = threading.Thread(target=self._worker, args=(identifier, client, stop),

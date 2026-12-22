@@ -134,7 +134,8 @@ def archive_artifacts(store, identifier):
     if not re.fullmatch(r'[a-f0-9]{32}', identifier):
         return ()
     return (store.directory / 'archives' / (identifier + '.zip'),
-            store.directory / 'import-plans' / (identifier + '.json'))
+            store.directory / 'import-plans' / (identifier + '.json'),
+            store.directory / 'direct-logs' / identifier)
 
 
 def candidates(store, db, cutoff):
@@ -156,6 +157,7 @@ def expire_indexes(store, cutoff, busy=lambda: False, control=None):
     control = control or MaintenanceControl()
     result = dict(deferred=False, expired_count=0, expired_ids=[], reclaimed_bytes=0,
                   deleted_archive_count=0, deleted_archive_bytes=0,
+                  deleted_direct_bytes=0,
                   compacted=False, cancelled=False, timed_out=False, reason='没有过期日志包或索引需要清理')
     reserved, before = False, None
 
@@ -215,7 +217,12 @@ def expire_indexes(store, cutoff, busy=lambda: False, control=None):
                     control.checkpoint()
                     try:
                         size = artifact.lstat().st_size
-                        artifact.unlink()
+                        if artifact.is_dir() and not artifact.is_symlink():
+                            direct_bytes = sum(path.lstat().st_size for path in artifact.rglob('*') if path.is_file())
+                            shutil.rmtree(artifact)
+                            result['deleted_direct_bytes'] += direct_bytes
+                        else:
+                            artifact.unlink()
                     except FileNotFoundError:
                         continue
                     if artifact.suffix == '.zip':
@@ -265,7 +272,8 @@ def expire_indexes(store, cutoff, busy=lambda: False, control=None):
     finally:
         try:
             if before is not None:
-                result['reclaimed_bytes'] = max(0, before - database_bytes(store)) + result['deleted_archive_bytes']
+                result['reclaimed_bytes'] = (max(0, before - database_bytes(store)) + result['deleted_archive_bytes']
+                                             + result['deleted_direct_bytes'])
         except OSError:
             pass  # Reporting failures must never leave maintenance locked.
         finally:

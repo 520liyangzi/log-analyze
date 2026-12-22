@@ -59,35 +59,43 @@ def run(base):
         else:
             raise AssertionError('Retired terminal route remains available: ' + path)
 
-    archive_bytes = io.BytesIO()
-    with zipfile.ZipFile(archive_bytes, 'w', compression=zipfile.ZIP_DEFLATED) as archive:
-        archive.writestr(MEMBER, '2026-09-30 10:00:00.000 INFO ' + MARKER + '\n')
-    status, uploaded = request('/api/upload?name=exe-smoke.zip', archive_bytes.getvalue(), 'application/zip')
-    assert status == 202 and uploaded['state'] == 'scanning', uploaded
-    identifier = uploaded['id']
-    reviewed = wait_state(identifier, 'review')
-    assert reviewed['records'] == 0 and reviewed['files'] == 0, 'Scan must not create a searchable index'
-    _, preview = request('/api/imports/preview?' + urlencode({'dataset': identifier}))
-    assert len(preview['groups']) == 1, preview
-    group = preview['groups'][0]
-    assert any(file['path'] == MEMBER for file in group['files']), group
-    fields = ('id', 'included', 'patterns', 'node', 'namespace', 'pod', 'service', 'kind', 'line_mode')
-    selection = {field: group[field] for field in fields}
-    selection.update(included=True, patterns='*.abc', node='smoke-node', namespace='smoke-ns',
-                     pod='smoke-pod', service='smoke-service', kind='runtime', line_mode='lines')
-    status, confirmed = request('/api/imports/confirm', dict(dataset=identifier, revision=preview['revision'],
-                                groups=[selection], encoding='auto', offset='+0800', unit='ms'))
-    assert status == 202 and confirmed['state'] == 'importing', confirmed
-    assert wait_state(identifier, 'ready')['records'] == 1
-    _, result = request('/api/search?' + urlencode({'dataset': identifier, 'q': MARKER}))
-    assert result['summary']['total'] == 1, result
-    record = result['rows'][0]
-    assert record['node'] == 'smoke-node' and record['pod'] == 'smoke-pod', record
-    assert record['kind'] == 'runtime' and record['path'] == MEMBER, record
-    assert 'exe-smoke.zip' in record['source'] and MEMBER in record['source'], record
-    _, evidence = request('/api/verify?' + urlencode({'id': record['id']}))
-    assert evidence['verified'] and MARKER in evidence['raw'], evidence
-    print('Packaged smoke passed: native assets, managed Git catalog, no terminal routes, scan-only review, edited layout, confirm, search and ZIP evidence.')
+    for mode in ('indexed', 'direct'):
+        archive_bytes = io.BytesIO()
+        with zipfile.ZipFile(archive_bytes, 'w', compression=zipfile.ZIP_DEFLATED) as archive:
+            archive.writestr(MEMBER, '2026-09-30 10:00:00.000 INFO ' + MARKER + '\n')
+        status, uploaded = request('/api/upload?name=exe-smoke.zip', archive_bytes.getvalue(), 'application/zip')
+        assert status == 202 and uploaded['state'] == 'scanning', uploaded
+        identifier = uploaded['id']
+        reviewed = wait_state(identifier, 'review')
+        assert reviewed['records'] == 0 and reviewed['files'] == 0, 'Scan must not create a searchable index'
+        _, preview = request('/api/imports/preview?' + urlencode({'dataset': identifier}))
+        assert len(preview['groups']) == 1, preview
+        group = preview['groups'][0]
+        assert any(file['path'] == MEMBER for file in group['files']), group
+        fields = ('id', 'included', 'patterns', 'node', 'namespace', 'pod', 'service', 'kind', 'line_mode')
+        selection = {field: group[field] for field in fields}
+        selection.update(included=True, patterns='*.abc', node='smoke-node', namespace='smoke-ns',
+                         pod='smoke-pod', service='smoke-service', kind='runtime', line_mode='lines')
+        status, confirmed = request('/api/imports/confirm', dict(dataset=identifier, revision=preview['revision'],
+                                    groups=[selection], encoding='auto', offset='+0800', unit='ms', storage_mode=mode))
+        assert status == 202 and confirmed['state'] == 'importing', confirmed
+        ready = wait_state(identifier, 'ready')
+        assert ready['storage_mode'] == mode
+        assert ready['records'] == (0 if mode == 'direct' else 1)
+        _, result = request('/api/search?' + urlencode({'dataset': identifier, 'q': MARKER}))
+        assert result['summary']['total'] == 1, result
+        assert result['storage_mode'] == mode
+        record = result['rows'][0]
+        if mode == 'direct':
+            assert str(record['id']).startswith('direct:')
+        _, context = request('/api/context?' + urlencode({'id': record['id']}))
+        assert context and MARKER in context[0]['raw']
+        assert record['node'] == 'smoke-node' and record['pod'] == 'smoke-pod', record
+        assert record['kind'] == 'runtime' and record['path'] == MEMBER, record
+        assert 'exe-smoke.zip' in record['source'] and MEMBER in record['source'], record
+        _, evidence = request('/api/verify?' + urlencode({'id': record['id']}))
+        assert evidence['verified'] and MARKER in evidence['raw'], evidence
+    print('Packaged smoke passed: native assets, managed Git catalog, no terminal routes, scan-only review, edited layout, indexed/direct preparation, search, context and ZIP evidence.')
 
 
 if __name__ == '__main__':

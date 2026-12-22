@@ -9,13 +9,13 @@
   let current = null, generation = 0, pollTimer, localTimer, queuePage = 1;
 
   function taskRows() { return state.datasets.filter(row => taskStates.has(row.state) && (row.layout_available || ['scanning','review'].includes(row.state))); }
-  function label(value) { return ({scanning:'扫描目录',review:'等待确认',importing:'建立索引',failed:'需要处理',ready:'导入完成'})[value] || value; }
+  function label(value, mode) { return ({scanning:'扫描目录',review:'等待确认',importing:mode==='direct'?'准备直接搜索':'建立索引',failed:'需要处理',ready:'导入完成'})[value] || value; }
   function chainText(group) { return Array.isArray(group.archive_chain) ? group.archive_chain.join(' → ') : String(group.archive_chain || current?.plan.name || '原始 ZIP'); }
   function revisionText(value) { return String(value ?? ''); }
   function edits(group) {
     return Object.fromEntries([['id',group.id], ...fields.map(key => [key, key === 'included' ? Boolean(group[key]) : key === 'patterns' ? String(group[key] || '').replace(/[\r\n]+/g, ',') : String(group[key] ?? (key === 'line_mode' ? 'lines' : ''))])]);
   }
-  function config() { return {encoding:$('#layoutEncoding').value,offset:$('#layoutOffset').value,unit:$('#layoutUnit').value}; }
+  function config() { return {encoding:$('#layoutEncoding').value,offset:$('#layoutOffset').value,unit:$('#layoutUnit').value,storage_mode:$('#layoutStorageMode').value}; }
   function encodingNeedsScan() { return Boolean(current?.plan && $('#layoutEncoding').value !== (current.plan.scan_encoding || current.plan.encoding || 'auto')); }
   function payload() { return {dataset:current.id,revision:current.plan.revision,groups:current.groups.map(edits),...config()}; }
   function setMessage(message, tone='') { $('#importLayoutStatus').textContent=message; $('#importLayoutStatus').className='layout-status'+(tone?' '+tone:''); }
@@ -48,9 +48,9 @@
     }
     const overrides=new Map((saved.groups||[]).map(group=>[String(group.id),group]));
     for(const group of current.groups){const override=overrides.get(String(group.id));if(override)Object.assign(group,edits({...group,...override}));}
-    for(const [id,key] of [['layoutEncoding','encoding'],['layoutOffset','offset'],['layoutUnit','unit']])if(saved[key]!==undefined)$('#'+id).value=saved[key];
+    for(const [id,key] of [['layoutEncoding','encoding'],['layoutOffset','offset'],['layoutUnit','unit'],['layoutStorageMode','storage_mode']])if(saved[key]!==undefined)$('#'+id).value=saved[key];
     current.dirty=true;current.localSaved=true;
-    setMessage('已恢复本浏览器尚未提交的改动。确认目录后，可以保存草稿或开始建立索引。');
+    setMessage('已恢复本浏览器尚未提交的改动。确认目录后，可以保存草稿或按选定方式开始导入。');
   }
   function updateButtons() {
     if (!current) return;
@@ -63,8 +63,10 @@
     $('#layoutRescan').hidden=!editable;$('#layoutRescan').disabled=busy||current.conflict;
     $('#layoutDiscard').disabled=busy||!editable;
     $('#layoutDiscard').textContent=cancellations.has(current.id)?'正在取消…':'取消导入';
-    $('#layoutConfirm').textContent=busy&&current.action==='confirm'?'正在提交…':'确认并建立索引 →';
-    $('#layoutEncodingNotice').textContent=encodingNeedsScan()?'编码已更改：请点击“重新扫描”更新样例与文件识别，再确认建立索引。可以先保存草稿。':'更改编码后，请重新扫描以更新样例与文件识别。';
+    const direct=$('#layoutStorageMode').value==='direct';
+    $('#layoutConfirm').textContent=busy&&current.action==='confirm'?'正在提交…':direct?'确认并直接搜索 →':'确认并建立索引 →';
+    $('#layoutStorageHint').textContent=direct?'仅准备已选日志文件，保留 GZIP 压缩；搜索时按条件扫描原文，不等待全文索引。支持节点、Pod、文件与时间筛选，首次完整查询仍需扫描所选文件。':'逐条解析日志并建立全文索引，适合需要反复查询的日志包；导入时间和磁盘占用会增加。';
+    $('#layoutEncodingNotice').textContent=encodingNeedsScan()?'编码已更改：请点击“重新扫描”更新样例与文件识别，再确认导入。可以先保存草稿。':'更改编码后，请重新扫描以更新样例与文件识别。';
     $('#layoutEncodingNotice').classList.toggle('layout-warnings',encodingNeedsScan());
   }
   function filteredGroups() {
@@ -113,7 +115,7 @@
   function renderPicker() {
     if(!current)return;
     const rows=taskRows().filter(row=>row.id===current.id||!cancellations.has(row.id));if(!rows.some(row=>row.id===current.id))rows.unshift({id:current.id,name:current.plan?.name||current.id,state:current.plan?.state||'scanning'});
-    $('#layoutTaskPicker').innerHTML=rows.map(row=>`<option value="${escapeHTML(row.id)}">${escapeHTML(row.name)} · ${escapeHTML(label(row.state))}</option>`).join('');
+    $('#layoutTaskPicker').innerHTML=rows.map(row=>`<option value="${escapeHTML(row.id)}">${escapeHTML(row.name)} · ${escapeHTML(label(row.state,row.storage_mode))}</option>`).join('');
     $('#layoutTaskPicker').value=current.id;
   }
   function renderQueue() {
@@ -123,7 +125,7 @@
     $('#importReviewQueue').hidden=!rows.length;
     $('#importReviewTasks').innerHTML=rows.slice((queuePage-1)*10,queuePage*10).map(row=>{
       const cancelling=cancellations.has(row.id),busy=cancelling||activeTasks.has(row.id)||(current?.id===row.id&&dialog.open&&current.busy);
-      return `<div class="import-review-task" data-import-task="${escapeHTML(row.id)}" aria-busy="${busy}"><div class="import-review-task-info"><strong>${escapeHTML(row.name)}</strong><span>${cancelling?'正在取消，等待清理此任务…':escapeHTML(label(row.state))} · 原 ZIP ${formatBytes(row.archive_bytes)}</span>${cancelErrors.has(row.id)?`<p class="import-cancel-error" role="status">${escapeHTML(cancelErrors.get(row.id))}</p>`:''}</div><div class="import-review-actions"><button type="button" class="quiet" data-import-open="${escapeHTML(row.id)}" ${busy?'disabled':''}>${row.state==='review'?'确认导入范围':row.state==='failed'?'查看并重试':'查看进度'}</button>${editableStates.has(row.state)||cancelling?`<button type="button" class="danger-outline import-cancel-button" data-import-cancel="${escapeHTML(row.id)}" ${busy?'disabled':''}>${cancelling?'正在取消…':'取消导入'}</button>`:''}</div></div>`;
+      return `<div class="import-review-task" data-import-task="${escapeHTML(row.id)}" aria-busy="${busy}"><div class="import-review-task-info"><strong>${escapeHTML(row.name)}</strong><span>${cancelling?'正在取消，等待清理此任务…':escapeHTML(label(row.state,row.storage_mode))} · 原 ZIP ${formatBytes(row.archive_bytes)}</span>${cancelErrors.has(row.id)?`<p class="import-cancel-error" role="status">${escapeHTML(cancelErrors.get(row.id))}</p>`:''}</div><div class="import-review-actions"><button type="button" class="quiet" data-import-open="${escapeHTML(row.id)}" ${busy?'disabled':''}>${row.state==='review'?'确认导入范围':row.state==='failed'?'查看并重试':'查看进度'}</button>${editableStates.has(row.state)||cancelling?`<button type="button" class="danger-outline import-cancel-button" data-import-cancel="${escapeHTML(row.id)}" ${busy?'disabled':''}>${cancelling?'正在取消…':'取消导入'}</button>`:''}</div></div>`;
     }).join('')+(pages>1?`<div class="layout-pagination"><button type="button" data-import-queue-page="${queuePage-1}" ${queuePage===1?'disabled':''}>上一页</button><span>第 ${queuePage} / ${pages} 页</span><button type="button" data-import-queue-page="${queuePage+1}" ${queuePage===pages?'disabled':''}>下一页</button></div>`:'');
     if(dialog.open)renderPicker();
   }
@@ -171,13 +173,14 @@
     }
   }
   function renderPlanStatus(plan) {
-    $('#importLayoutMeta').textContent=`${plan.name||current.id} · ${label(plan.state)} · 规则版本 ${plan.revision??'—'}`;
-    const progress=plan.progress||{};
-    setMessage(plan.state==='scanning'?`正在扫描实际目录与日志样例，尚未建立索引。已检查 ${number(progress.entries)} 个条目 · ${number(progress.groups)} 个目录。${progress.message||''}`:plan.state==='importing'?`正在按确认的规则建立索引：${number(progress.files)} 个文件 · ${number(progress.records)} 条记录 · ${formatBytes(progress.bytes)}。可关闭窗口继续使用其它日志包。`:plan.state==='failed'?`上次处理未完成：${plan.error||'请检查规则或重新扫描'}。已保存原 ZIP，可以修改后重试。`:plan.state==='ready'?'导入完成，可以开始搜索。':'请核对目录归属与文件规则；未勾选目录不会导入。',plan.state==='failed'?'error':'');
+    $('#importLayoutMeta').textContent=`${plan.name||current.id} · ${label(plan.state,plan.storage_mode)} · 规则版本 ${plan.revision??'—'}`;
+    const progress=plan.progress||{},direct=plan.storage_mode==='direct'||progress.stage==='preparing_direct';
+    const importing=direct?`正在准备直接搜索：${number(progress.files)} 个文件 · ${formatBytes(progress.bytes)}。只准备日志文件，不建立全文索引；可关闭窗口继续使用其它日志包。`:`正在按确认的规则建立索引：${number(progress.files)} 个文件 · ${number(progress.records)} 条记录 · ${formatBytes(progress.bytes)}。可关闭窗口继续使用其它日志包。`;
+    setMessage(plan.state==='scanning'?`正在扫描实际目录与日志样例，尚未建立索引。已检查 ${number(progress.entries)} 个条目 · ${number(progress.groups)} 个目录。${progress.message||''}`:plan.state==='importing'?importing:plan.state==='failed'?`上次处理未完成：${plan.error||'请检查规则或重新扫描'}。已保存原 ZIP，可以修改后重试。`:plan.state==='ready'?'日志已就绪，可以开始搜索。':'请核对目录归属与文件规则，选择直接搜索或建立索引；未勾选目录不会导入。',plan.state==='failed'?'error':'');
   }
   function adopt(plan, restore=true) {
     current.plan=plan;current.groups=(plan.groups||[]).map(group=>({...group,line_mode:group.line_mode||'lines'}));current.byId=new Map(current.groups.map(group=>[String(group.id),group]));current.dirty=false;current.conflict=false;
-    $('#layoutEncoding').value=plan.encoding||'auto';$('#layoutOffset').value=plan.offset||'+0800';$('#layoutUnit').value=plan.unit||'ms';
+    $('#layoutEncoding').value=plan.encoding||'auto';$('#layoutOffset').value=plan.offset||'+0800';$('#layoutUnit').value=plan.unit||'ms';$('#layoutStorageMode').value=plan.storage_mode||'direct';
     renderPlanStatus(plan);
     $('#importLayoutWarnings').hidden=!plan.warnings?.length;
     $('#importLayoutWarnings').textContent=(plan.warnings||[]).map(value=>typeof value==='string'?value:JSON.stringify(value)).join('\n');
@@ -196,7 +199,7 @@
         const row=datasets.find(item=>item.id===id);
         if(!row){current.plan.state='missing';setMessage('该任务已被删除，停止刷新。可以关闭窗口查看其它导入任务。','error');updateButtons();void refreshDatasets().catch(()=>{});return;}
         if(['scanning','importing'].includes(row.state)){
-          Object.assign(current.plan,{state:row.state,error:row.error,progress:row.progress});
+          Object.assign(current.plan,{state:row.state,error:row.error,progress:row.progress,storage_mode:row.storage_mode});
           renderPlanStatus(current.plan);updateButtons();schedulePreview();
         }else{
           const plan=await api('/api/imports/preview?dataset='+encodeURIComponent(id));
@@ -204,7 +207,7 @@
           adopt(plan);
           if(['scanning','importing'].includes(plan.state))schedulePreview();
           void refreshDatasets(plan.state==='ready'?id:undefined).catch(()=>{});
-          if(plan.state==='ready'&&current.submitted){dialog.close();setView('search');toast('索引已完成，可以搜索该日志包');}
+          if(plan.state==='ready'&&current.submitted){dialog.close();setView('search');toast(plan.storage_mode==='direct'?'日志已就绪，免建索引即可搜索':'索引已完成，可以搜索该日志包');}
         }
       }catch(error){if(token!==generation||!dialog.open)return;setMessage(`任务状态暂不可用：${error.message}。稍后自动重试。`,'error');if(error.status!==404)schedulePreview(5000);}
     },delay);
@@ -226,12 +229,12 @@
     if(action==='confirm'&&encodingNeedsScan())return setMessage('编码已更改，请重新扫描以更新文本样例与文件识别后再确认。','error');
     if(action==='confirm'&&!current.groups.some(group=>group.included))return setMessage('请至少勾选一个目录。','error');
     persistDraft();const id=current.id,token=generation,body=payload();current.busy=true;current.action=action;activeTasks.add(id);updateButtons();renderQueue();
-    setMessage(action==='confirm'?'正在保存规则并提交索引任务…':'正在保存草稿…');
+    setMessage(action==='confirm'?'正在保存规则并提交'+(body.storage_mode==='direct'?'直接搜索准备任务…':'索引任务…'):'正在保存草稿…');
     try{
       const result=await api('/api/imports/'+(action==='confirm'?'confirm':'draft'),body);
       if(token!==generation||current?.id!==id)return;
       discardLocal(id);current.dirty=false;current.busy=false;
-      if(action==='confirm'){current.submitted=true;current.plan.state=result.state||'importing';setMessage('确认成功，正在建立索引。可关闭窗口，导入任务会继续运行。');updateButtons();statusNote();schedulePreview(500);void refreshDatasets().catch(()=>{});}
+      if(action==='confirm'){current.submitted=true;current.plan.state=result.state||'importing';current.plan.storage_mode=body.storage_mode;setMessage(body.storage_mode==='direct'?'确认成功，正在准备日志文件，不建立全文索引。可关闭窗口，任务会继续运行。':'确认成功，正在建立索引。可关闭窗口，导入任务会继续运行。');updateButtons();statusNote();schedulePreview(500);void refreshDatasets().catch(()=>{});}
       else {adopt(result,false);setMessage('草稿已保存到服务电脑，刷新页面或稍后回来都可以继续。');void refreshDatasets().catch(()=>{});}
     }catch(error){
       if(token!==generation||current?.id!==id)return;
@@ -250,7 +253,7 @@
     card.classList.toggle('excluded',!group.included);dirty();
   });
   $('#layoutGroups').addEventListener('toggle',event=>{if(event.target.matches('details.layout-files')&&event.target.open)showFiles(event.target);},true);
-  for(const id of ['layoutEncoding','layoutOffset','layoutUnit'])$('#'+id).addEventListener('input',dirty);
+  for(const id of ['layoutEncoding','layoutOffset','layoutUnit','layoutStorageMode'])$('#'+id).addEventListener('input',dirty);
   for(const id of ['layoutFilter','layoutSelectionFilter'])$('#'+id).addEventListener('input',()=>{if(current){current.page=1;renderGroups();}});
   $('#layoutPrev').addEventListener('click',()=>{current.page--;renderGroups();});$('#layoutNext').addEventListener('click',()=>{current.page++;renderGroups();});
   for(const [id,included] of [['layoutSelectAll',true],['layoutSelectNone',false]])$('#'+id).addEventListener('click',()=>{for(const group of filteredGroups())group.included=included;dirty();renderGroups();});
@@ -267,7 +270,7 @@
       if(current.plan.revision){
         const saved=await api('/api/imports/draft',{dataset:id,revision:current.plan.revision,...config()});
         if(token!==generation)return;
-        Object.assign(current.plan,{revision:saved.revision,encoding:saved.encoding,scan_encoding:saved.scan_encoding,offset:saved.offset,unit:saved.unit});
+        Object.assign(current.plan,{revision:saved.revision,encoding:saved.encoding,scan_encoding:saved.scan_encoding,offset:saved.offset,unit:saved.unit,storage_mode:saved.storage_mode});
         persistDraft();
       }
       await api('/api/imports/rescan',{dataset:id});if(token!==generation)return;

@@ -189,6 +189,8 @@ async function cancelPendingImportRegression(page, retainedId, dialogs) {
     const preview = await waitForReview(page, upload.id);
     await page.locator('#layoutConfirm:not([disabled])').waitFor();
     await assertNotIndexed(page, upload.id);
+    assert.equal(await page.locator('#layoutStorageMode').inputValue(), 'direct');
+    await page.locator('#layoutStorageMode').selectOption('indexed');
 
     const custom = preview.groups.find(group => group.directory === 'custom/logs');
     const excluded = preview.groups.find(group => group.directory.includes('excluded-pod'));
@@ -215,6 +217,7 @@ async function cancelPendingImportRegression(page, retainedId, dialogs) {
     await page.locator('#layoutSave:not([disabled])').waitFor();
     const savedPreview = await json(page, `/api/imports/preview?dataset=${upload.id}`);
     assert.notEqual(savedPreview.revision, preview.revision, 'saving must persist a new draft revision');
+    assert.equal(savedPreview.storage_mode, 'indexed');
     const savedGroup = savedPreview.groups.find(item => item.id === custom.id);
     assert.equal(savedGroup.line_mode, 'lines');
     for (const [field, value] of Object.entries(mappings)) assert.equal(savedGroup[field], value);
@@ -229,6 +232,7 @@ async function cancelPendingImportRegression(page, retainedId, dialogs) {
     await page.locator(`[data-import-open="${upload.id}"]`).click();
     await page.locator('#importLayoutDialog[open]').waitFor();
     await page.locator('#layoutConfirm:not([disabled])').waitFor();
+    assert.equal(await page.locator('#layoutStorageMode').inputValue(), 'indexed', 'saved mode must survive reload');
     await page.locator('#layoutFilter').fill('custom/logs');
     for (const [field, value] of Object.entries(mappings)) {
       assert.equal(await group(custom.id).locator(`[data-layout-field="${field}"]`).inputValue(), value);

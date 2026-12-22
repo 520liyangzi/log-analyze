@@ -160,7 +160,7 @@ class ImportPlansTests(unittest.TestCase):
         edit.update(included=True, patterns='service.log', node='my-node', namespace='my-space',
                     pod='my-pod', service='my-service', kind='my-kind', line_mode='lines')
         result = self.store.imports.confirm(self.body(preview, edits))
-        self.assertEqual(result, {'id': identifier, 'state': 'importing'})
+        self.assertEqual(result, {'id': identifier, 'state': 'importing', 'storage_mode': 'indexed'})
         self.drain()
         self.assertEqual(self.row(identifier)['state'], 'ready')
         found = self.store.search({'dataset': identifier, 'q': 'service-'})

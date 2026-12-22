@@ -29,6 +29,8 @@ from log_collector import LogCollector
 from index_retention import IndexMaintenance, dataset_lifecycle, expire_indexes
 from retention import RetentionManager
 from runtime_paths import APP_ROOT, FROZEN, RESOURCE_ROOT
+from log_names import logical_log_name
+from direct_search import DirectSearch
 
 STAMP = re.compile(r'^\[?((?:\d{4}-\d\d-\d\d|\d{8})[ T]\d\d:\d\d:\d\d(?:[.,]\d{1,6})?)(?:\s*([+-]\d{4}))?')
 ROOT = re.compile(r'^\[[^\]]+\]\s*\[([^\]]*)\]\s*\[([^\]]*)\]\s*\[(TRACE|DEBUG|INFO|WARN|ERROR|FATAL)\]\s*\[([^\]]*)\]')
@@ -141,6 +143,16 @@ class Store:
             ''')
             if 'archive_chain' not in {r['name'] for r in db.execute('PRAGMA table_info(files)')}:
                 db.execute("ALTER TABLE files ADD COLUMN archive_chain TEXT")
+            file_columns = {r['name'] for r in db.execute('PRAGMA table_info(files)')}
+            for key, kind in [('logical_filename', 'TEXT'), ('direct_path', 'TEXT'),
+                              ('line_mode', "TEXT DEFAULT 'auto'")]:
+                if key not in file_columns:
+                    db.execute(f'ALTER TABLE files ADD COLUMN {key} {kind}')
+            # Only the small file catalogue needs migrating, never the log text.
+            for row in db.execute('SELECT id,filename FROM files WHERE logical_filename IS NULL').fetchall():
+                db.execute('UPDATE files SET logical_filename=? WHERE id=?',
+                           (logical_log_name(row['filename']), row['id']))
+            db.execute('CREATE INDEX IF NOT EXISTS files_logical_name ON files(dataset,logical_filename)')
             columns = {r['name'] for r in db.execute('PRAGMA table_info(logs)')}
             for key, kind in EXTRA_FIELDS.items():
                 if key not in columns:
@@ -148,7 +160,10 @@ class Store:
             dataset_columns = {r['name'] for r in db.execute('PRAGMA table_info(datasets)')}
             for key, kind in [('parser_version', 'INTEGER DEFAULT 1'), ('index_version', 'INTEGER DEFAULT 1'),
                               ('completed_at', 'TEXT'), ('expired_at', 'TEXT'),
-                              ('audit', "TEXT DEFAULT '{}' ")]:
+                              ('audit', "TEXT DEFAULT '{}' "),
+                              ('storage_mode', "TEXT DEFAULT 'indexed'"),
+                              ('encoding', "TEXT DEFAULT 'auto'"), ('offset', "TEXT DEFAULT '+0800'"),
+                              ('unit', "TEXT DEFAULT 'ms'")]:
                 if key not in dataset_columns:
                     db.execute(f'ALTER TABLE datasets ADD COLUMN {key} {kind}')
             db.execute("INSERT OR IGNORE INTO log_metadata SELECT 'last_log_id',CAST(COALESCE(MAX(id),0) AS TEXT) FROM logs")
@@ -163,7 +178,8 @@ class Store:
                 has_rows = db.execute('SELECT 1 FROM logs WHERE dataset=? LIMIT 1', (identifier,)).fetchone()
                 has_files = db.execute('SELECT 1 FROM files WHERE dataset=? LIMIT 1', (identifier,)).fetchone()
                 archive = self.directory / 'archives' / (identifier + '.zip')
-                if not has_rows and not has_files and not archive.exists():
+                direct_files = self.directory / 'direct-logs' / identifier
+                if not has_rows and not has_files and not archive.exists() and not direct_files.exists():
                     db.execute('DELETE FROM datasets WHERE id=?', (identifier,))
                 else:
                     db.execute("UPDATE datasets SET state='ready',error='上次删除被中断，请重新删除' WHERE id=?",
@@ -185,6 +201,7 @@ class Store:
         self.write_fts = 'log_fts_v2' if 'log_fts_v2' in self.fts_tables else (
             'log_fts' if 'log_fts' in self.fts_tables else '')
         self.imports = ImportPlans(self)
+        self.direct = DirectSearch(self, parse_line, timestamp, STAMP)
 
     def fts_table(self, index_version):
         """Return only the FTS generation that actually contains this dataset."""
@@ -260,6 +277,12 @@ class Store:
         started = time.monotonic()
         try:
             resolve = build_resolver(plan) if plan is not None else None
+            if keep_archive and re.fullmatch(r'[a-f0-9]{32}', identifier):
+                previous_direct = self.directory / 'direct-logs' / identifier
+                if previous_direct.is_symlink():
+                    previous_direct.unlink()
+                elif previous_direct.exists():
+                    shutil.rmtree(previous_direct)
             with self.connect() as db:
                 if keep_archive:
                     # A process may have stopped after committing import batches.
@@ -317,7 +340,8 @@ class Store:
                     cursor = db.execute('INSERT INTO files(dataset,node,namespace,pod,service,kind,filename,archive,path,source,encoding) VALUES(?,?,?,?,?,?,?,?,?,?,?)',
                                         (identifier, *[meta[key] for key in ('node','namespace','pod','service','kind','filename','archive','path','source')], encoding))
                     fid = cursor.lastrowid
-                    db.execute('UPDATE files SET archive_chain=? WHERE id=?', (json.dumps(chain), fid))
+                    db.execute('UPDATE files SET archive_chain=?,logical_filename=?,line_mode=? WHERE id=?',
+                               (json.dumps(chain), logical_log_name(meta['filename']), line_mode, fid))
                     before = stats['records']
                     pending, parsed, start, end, size = [], None, 0, 0, 0
                     selected = encoding
@@ -476,7 +500,7 @@ class Store:
             row['audit'] = json.loads(row['audit'])
             if row['state'] == 'ready' and row['parser_version'] < PARSER_VERSION:
                 row['warnings'].append('该日志包使用旧版解析器，请重新上传以修正 Pod 并补充 RouteID 等新字段。')
-            if row['state'] == 'ready' and row['index_version'] < INDEX_VERSION:
+            if row['state'] == 'ready' and row['storage_mode'] != 'direct' and row['index_version'] < INDEX_VERSION:
                 row['warnings'].append('该日志包使用旧版全文索引；仍可正常搜索，重新导入可减少磁盘占用并加快导入。')
             row['progress'] = self.progress.get(row['id'])
             archive = self.directory / 'archives' / (row['id'] + '.zip')
@@ -488,6 +512,11 @@ class Store:
             row['layout_available'] = ((self.directory / 'import-plans' / (row['id'] + '.json')).is_file()
                                        or (row['state'] in ('scanning', 'review', 'failed') and archive.is_file()))
         return rows
+
+    def storage_mode(self, identifier):
+        with self.connect() as db:
+            self.require_ready(db, identifier)
+            return db.execute('SELECT storage_mode FROM datasets WHERE id=?', (identifier,)).fetchone()[0]
 
     def expire_indexes(self, cutoff, busy=lambda: False, control=None):
         return expire_indexes(self, cutoff, busy, control=control)
@@ -514,6 +543,8 @@ class Store:
                 raise ValueError('日志包正在扫描或导入，完成后再删除')
             if row['state'] == 'deleting':
                 return
+            if self.direct.busy(identifier):
+                raise ValueError('该日志包正在直接搜索或导出，请等当前读取完成后再删除')
             db.execute("UPDATE datasets SET state='deleting',error=? WHERE id=?",
                        ('compact' if compact else '', identifier))
         self.pool.submit(self.delete_dataset, identifier, row['state'], compact)
@@ -530,6 +561,12 @@ class Store:
                 db.execute('DELETE FROM files WHERE dataset=?', (identifier,))
             (self.directory / 'archives' / (identifier + '.zip')).unlink(missing_ok=True)
             (self.directory / 'import-plans' / (identifier + '.json')).unlink(missing_ok=True)
+            if re.fullmatch(r'[a-f0-9]{32}', identifier):
+                direct_path = self.directory / 'direct-logs' / identifier
+                if direct_path.is_symlink():
+                    direct_path.unlink()
+                elif direct_path.exists():
+                    shutil.rmtree(direct_path)
             # Fast deletion keeps free database pages for later imports. VACUUM
             # rewrites the entire database and is therefore explicitly opt-in.
             with self.connect() as db:
@@ -563,10 +600,10 @@ class Store:
         """Small task snapshot so an Agent does not spend turns rediscovering the index."""
         with self.connect() as db:
             self.require_ready(db, identifier)
-            dataset = dict(db.execute('SELECT name,files,records,warnings,audit,parser_version FROM datasets WHERE id=?',
+            dataset = dict(db.execute('SELECT name,files,records,warnings,audit,parser_version,storage_mode FROM datasets WHERE id=?',
                                       (identifier,)).fetchone())
             dimensions = {}
-            for column in ('node', 'namespace', 'pod', 'service', 'kind'):
+            for column in ('node', 'namespace', 'pod', 'service', 'kind', 'logical_filename'):
                 values = [row[0] for row in db.execute(
                     f'SELECT DISTINCT {column} FROM files WHERE dataset=? ORDER BY {column} LIMIT 201', (identifier,))]
                 dimensions[column + 's'] = values[:200]
@@ -602,8 +639,11 @@ class Store:
                            "(l.url=? OR substr(l.url,length(?)+1,1)='?')")
             args.extend([endpoint, endpoint + '@', endpoint, endpoint])
         if params.get('filename'):
-            clauses.append('f.filename GLOB ?')
-            args.append(params['filename'])
+            clauses.append('(f.filename GLOB ? OR f.logical_filename GLOB ?)')
+            args.extend([params['filename'], params['filename']])
+        if params.get('logical_filename'):
+            clauses.append('f.logical_filename=?')
+            args.append(params['logical_filename'])
         for key, op in (('start', '>='), ('end', '<=')):
             if params.get(key):
                 value = timestamp(params[key])
@@ -641,6 +681,8 @@ class Store:
         return ' AND '.join(clauses), args
 
     def search(self, params):
+        if self.storage_mode(params.get('dataset', '')) == 'direct':
+            return self.direct.search(params)
         before = time.monotonic()
         where, args = self.query_parts(params)
         page, size = max(1, int(params.get('page', 1))), min(200, max(1, int(params.get('size', 50))))
@@ -656,9 +698,11 @@ class Store:
                 avg(l.duration) avg_duration''' + join, args).fetchone())
             rows = [dict(row) for row in db.execute('SELECT l.*,f.node,f.namespace,f.pod,f.service,f.kind,f.filename,f.archive,f.path,f.source' + join +
                                                    ' ORDER BY ' + order + ' LIMIT ? OFFSET ?', args + [size, (page - 1) * size])]
-        return dict(rows=rows, summary=summary, page=page, size=size, elapsed_ms=round((time.monotonic() - before) * 1000), fts=self.fts)
+        return dict(rows=rows, summary=summary, page=page, size=size, elapsed_ms=round((time.monotonic() - before) * 1000), fts=self.fts, storage_mode='indexed')
 
     def context(self, identifier, radius=10):
+        if str(identifier).startswith('direct:'):
+            return self.direct.context(identifier, radius)
         with self.connect() as db:
             row = db.execute('SELECT * FROM logs WHERE id=?', (identifier,)).fetchone()
             if not row:
@@ -668,6 +712,8 @@ class Store:
                                                (row['file_id'], max(1, row['line'] - radius), row['end_line'] + radius))]
 
     def record(self, identifier, dataset=None):
+        if str(identifier).startswith('direct:'):
+            return self.direct.record(identifier, dataset)
         with self.connect() as db:
             if dataset:
                 self.require_ready(db, dataset)
@@ -760,9 +806,12 @@ class Store:
         original = '\n'.join(lines)
         return dict(available=True, verified=original == row['raw'], id=identifier, source=row['source'],
                     line=row['line'], end_line=row['end_line'], raw=original,
-                    comparison='按导入编码解码并去除行尾换行符后，与索引原文比较；不是日志语义准确性的证明。')
+                    comparison='按导入编码解码并去除行尾换行符后，与搜索原文比较；不是日志语义准确性的证明。')
 
     def export(self, params):
+        if self.storage_mode(params.get('dataset', '')) == 'direct':
+            yield from self.direct.export(params)
+            return
         where, args = self.query_parts(params)
         with self.connect() as db:
             self.require_ready(db, params.get('dataset', ''))
@@ -771,7 +820,7 @@ class Store:
 
 
 class Handler(BaseHTTPRequestHandler):
-    server_version = 'LogScope/2.5.8'
+    server_version = 'LogScope/2.6.0'
     def log_message(self, fmt, *args):
         pass
     @property
@@ -847,13 +896,13 @@ class Handler(BaseHTTPRequestHandler):
             elif parsed.path == '/api/search':
                 self.json(self.store.search(params))
             elif parsed.path == '/api/context':
-                self.json(self.store.context(int(params['id']), min(200, max(1, int(params.get('radius', 15))))))
+                self.json(self.store.context(params['id'], min(200, max(1, int(params.get('radius', 15))))))
             elif parsed.path == '/api/record':
-                self.json(self.store.record(int(params['id']), params.get('dataset')))
+                self.json(self.store.record(params['id'], params.get('dataset')))
             elif parsed.path == '/api/verify':
-                self.json(self.store.verify(int(params['id'])))
+                self.json(self.store.verify(params['id']))
             elif parsed.path == '/api/correlate':
-                self.json(self.store.correlate(int(params['id']), params.get('seconds', 5), params.get('same_thread') == '1',
+                self.json(self.store.correlate(params['id'], params.get('seconds', 5), params.get('same_thread') == '1',
                                                params.get('page', 1), params.get('kind', ''), params.get('size', 50)))
             elif parsed.path == '/api/analysis/rules':
                 self.json(self.server.chats.rules.get(params.get('version')))

@@ -54,7 +54,7 @@ function saveUI() {
   try { localStorage.setItem(UI_STATE_KEY,JSON.stringify(value)); } catch {}
 }
 function restoreSearchForm(values={}) {
-  const dynamic=new Set(['node','pod','service','kind']);
+  const dynamic=new Set(['node','pod','service','kind','logical_filename']);
   for(const element of $('#searchForm').elements) {
     const key=element.name||element.id;
     if(!key||dynamic.has(key)||values[key]===undefined)continue;
@@ -63,7 +63,8 @@ function restoreSearchForm(values={}) {
   if(values.node){$('#node').value=values.node;updateFilters();}
   if(values.pod){$('#pod').value=values.pod;updateFilters();}
   if(values.service){$('#service').value=values.service;updateFilters();}
-  if(values.kind)$('#kind').value=values.kind;
+  if(values.kind){$('#kind').value=values.kind;updateFilters();}
+  if(values.logical_filename)$('#logicalFilename').value=values.logical_filename;
   $('#advanced').open=Boolean(savedUI.advanced);updateFilters();
 }
 function highlight(raw, keyword) {
@@ -101,6 +102,8 @@ function empty(container, title, message, importButton=false) {
 }
 function clearResults() {
   state.lastSearch = null; state.lastTrace = null; state.rows.clear(); state.searchSerial++; state.traceSerial++;
+  $('#searchActivity').hidden=true;$('#traceActivity').hidden=true;
+  $('#searchForm button[type="submit"]').disabled=false;$('#searchForm button[type="submit"]').innerHTML='搜索日志 <span>↵</span>';$('#traceForm button').disabled=false;
   state.correlation = null; $('#correlation').hidden = true;
   empty($('#searchResults'), state.dataset ? '准备好，从一个关键词开始' : '无需解压，从目录确认开始', state.dataset ? '输入接口、异常关键字或时间片段，搜索全部节点；也可以直接搜索查看所有日志。' : '上传 ZIP，扫描实际目录并确认范围后，统一搜索各节点的文本与 GZIP 日志。', !state.dataset);
   empty($('#traceResults'),'输入流水号，查看请求时间线','流水号按原始字符串匹配，长数字不会丢失精度。');
@@ -120,7 +123,7 @@ async function refreshDatasets(selectId) {
   $('#dataset').innerHTML = ready.length ? ready.map(d => `<option value="${d.id}">${escapeHTML(d.name)}</option>`).join('') : '<option value="">尚未导入日志包</option>';
   $('#dataset').value = state.dataset;
   const current = ready.find(d => d.id === state.dataset);
-  $('#datasetInfo').textContent = current ? `${number(current.files)} 份日志文件 · ${number(current.records)} 条记录 · 原包 ${formatBytes(current.archive_bytes)}${current.audit?.manifest_checked ? ' · 清单缺失 '+number(current.audit.missing_count)+' 份' : ''}` : '上传 ZIP，先确认目录再建立索引。';
+  $('#datasetInfo').textContent = current ? `${number(current.files)} 份日志文件 · ${current.storage_mode==='direct'?'免建索引 · 按需搜索':number(current.records)+' 条记录'} · 原包 ${formatBytes(current.archive_bytes)}${current.audit?.manifest_checked ? ' · 清单缺失 '+number(current.audit.missing_count)+' 份' : ''}` : '上传 ZIP，确认目录后直接搜索，也可建立索引。';
   $('#deleteDataset').disabled=!current;
   const pending = datasets.find(d => d.state === 'importing');
   const scanning = datasets.find(d => d.state === 'scanning');
@@ -134,9 +137,10 @@ async function refreshDatasets(selectId) {
     status.hidden = false;
     const p=pending.progress||{};
     const current=p.current?` · ${p.current}`:'';
-    showProgress(status,`正在解析并建立索引：${pending.name}`,`已处理 ${number(p.files)} 个文件 · ${number(p.records)} 条记录 · ${formatBytes(p.bytes)} · ${number(p.records_per_second)} 条/秒${current}`);
+    if(pending.storage_mode==='direct'||p.stage==='preparing_direct')showProgress(status,`正在准备直接搜索：${pending.name}`,`已准备 ${number(p.files)} 个文件 · ${formatBytes(p.bytes)}${current} · 不建立全文索引`);
+    else showProgress(status,`正在解析并建立索引：${pending.name}`,`已处理 ${number(p.files)} 个文件 · ${number(p.records)} 条记录 · ${formatBytes(p.bytes)} · ${number(p.records_per_second)} 条/秒${current}`);
   } else if (scanning) {
-    status.hidden = false; showProgress(status, `正在扫描 ZIP 目录：${scanning.name}`, '只识别目录与日志样例，确认导入范围后才建立索引。');
+    status.hidden = false; showProgress(status, `正在扫描 ZIP 目录：${scanning.name}`, '只识别目录与日志样例，确认后可直接搜索，也可选择建立索引。');
   } else if (failed && !failed.layout_available && datasets[0]?.id === failed.id && !selectId) {
     status.hidden = false; status.classList.add('failed'); status.textContent = `导入失败：${failed.name} — ${failed.error}。已有日志包仍可使用。`;
   } else if (current?.warnings?.length) {
@@ -182,8 +186,10 @@ function updateFilters() {
   // Encode namespace separately so identical pod names in different namespaces stay distinct.
   options('pod',candidates.map(f => f.namespace + '/' + f.pod),'全部 Pod');
   options('service',candidates.filter(f => !$('#pod').value || f.namespace + '/' + f.pod === $('#pod').value).map(f => f.service),'全部服务');
-  options('kind',candidates.filter(f => !$('#pod').value || f.namespace + '/' + f.pod === $('#pod').value).filter(f => !$('#service').value || f.service === $('#service').value).map(f => f.kind),'全部类型');
-  $('#scopeText').textContent = `当前范围：${$('#node').value || '全部节点'} · ${$('#pod').value || '全部 Pod'} · ${$('#kind').value || '全部日志'}`;
+  const scoped=candidates.filter(f => !$('#pod').value || f.namespace + '/' + f.pod === $('#pod').value).filter(f => !$('#service').value || f.service === $('#service').value);
+  options('kind',scoped.map(f => f.kind),'全部类型');
+  options('logicalFilename',scoped.filter(f => !$('#kind').value || f.kind === $('#kind').value).map(f => f.logical_filename || f.filename),'全部日志文件');
+  $('#scopeText').textContent = `当前范围：${$('#node').value || '全部节点'} · ${$('#pod').value || '全部 Pod'} · ${$('#logicalFilename').value || $('#kind').value || '全部日志'}`;
 }
 function searchParams() {
   const params = Object.fromEntries(new FormData($('#searchForm')));
@@ -199,9 +205,9 @@ function normalizeTimeFilter(value) {
   return text;
 }
 function rowHTML(row, keyword, timeline=false) {
-  state.rows.set(row.id,row);
+  state.rows.set(String(row.id),row);
   const error = row.status >= 400 || ['ERROR','FATAL'].includes(row.level);
-  return `<article class="log-row"><div class="log-meta"><span class="log-time">${escapeHTML(row.time || '未识别时间')}</span><span class="badge ${error ? 'error' : row.level === 'WARN' ? 'warn' : ''}">${escapeHTML(row.level || 'RAW')}</span>${row.status ? `<span class="badge ${row.status>=400?'error':'success'}">${row.status}</span>`:''}<span class="log-pod">${escapeHTML(row.pod)}</span><span class="log-kind">${escapeHTML(row.filename)}</span>${row.duration!=null?`<span>${number(row.duration)} ms</span>`:''}<span class="log-number">L${row.line}${row.end_line>row.line?'–'+row.end_line:''}</span></div><pre class="log-content ${error?'is-error':''}">${highlight(row.raw,keyword)}</pre>${structuredRow(row,timeline)}<p class="source-path"><span>来源</span>${escapeHTML(row.source)}</p><div class="log-actions"><button data-action="context" data-id="${row.id}">查看上下文</button><button data-action="verify" data-id="${row.id}">核验原始压缩包</button>${row.ts!=null?`<button data-action="correlate" data-id="${row.id}">同 Pod 相邻日志 →</button>`:''}${row.trace && !timeline?`<button data-action="trace" data-id="${row.id}">追踪流水号</button>`:''}<button data-action="copy" data-id="${row.id}">复制原文</button><span class="thread-label">${escapeHTML(row.node)}${row.thread?' · '+escapeHTML(row.thread):''}</span></div></article>`;
+  return `<article class="log-row"><div class="log-meta"><span class="log-time">${escapeHTML(row.time || '未识别时间')}</span><span class="badge ${error ? 'error' : row.level === 'WARN' ? 'warn' : ''}">${escapeHTML(row.level || 'RAW')}</span>${row.status ? `<span class="badge ${row.status>=400?'error':'success'}">${row.status}</span>`:''}<span class="log-pod">${escapeHTML(row.pod)}</span><span class="log-kind">${escapeHTML(row.filename)}</span>${row.duration!=null?`<span>${number(row.duration)} ms</span>`:''}<span class="log-number">L${row.line}${row.end_line>row.line?'–'+row.end_line:''}</span></div><pre class="log-content ${error?'is-error':''}">${highlight(row.raw,keyword)}</pre>${structuredRow(row,timeline)}<p class="source-path"><span>来源</span>${escapeHTML(row.source)}</p><div class="log-actions"><button data-action="context" data-id="${escapeHTML(String(row.id))}">查看上下文</button><button data-action="verify" data-id="${escapeHTML(String(row.id))}">核验原始压缩包</button>${row.ts!=null?`<button data-action="correlate" data-id="${escapeHTML(String(row.id))}">同 Pod 相邻日志 →</button>`:''}${row.trace && !timeline?`<button data-action="trace" data-id="${escapeHTML(String(row.id))}">追踪流水号</button>`:''}<button data-action="copy" data-id="${escapeHTML(String(row.id))}">复制原文</button><span class="thread-label">${escapeHTML(row.node)}${row.thread?' · '+escapeHTML(row.thread):''}</span></div></article>`;
 }
 function structuredRow(row,timeline) {
   const fields=[['TraceID',row.trace],['RouteID',row.route_id],['RequestId',row.request_id],['线程编号',row.thread_id],['响应字节',row.response_size],['WSF 模块',row.module],['代码位置',row.code_file?`${row.code_file}:${row.code_line ?? ''} · ${row.code_method || ''}`:row.logger?`${row.logger}:${row.code_line ?? ''}`:'']];
@@ -211,7 +217,7 @@ function structuredRow(row,timeline) {
     const sameScope=anchor.node===row.node&&anchor.namespace===row.namespace&&anchor.pod===row.pod;
     association=anchor.trace&&row.trace===anchor.trace?'同流水号':sameScope&&anchor.thread&&row.thread===anchor.thread?'同线程候选':sameScope?'相邻时间候选':'其他来源';
   }
-  return `<div class="parsed-fields">${tags}${association?`<span class="badge">${association}</span>`:''}${row.route_id||row.request_id?`<button class="text-button" data-action="request-key" data-id="${row.id}">按请求标识搜索 →</button>`:''}</div>`;
+  return `<div class="parsed-fields">${tags}${association?`<span class="badge">${association}</span>`:''}${row.route_id||row.request_id?`<button class="text-button" data-action="request-key" data-id="${escapeHTML(String(row.id))}">按请求标识搜索 →</button>`:''}</div>`;
 }
 function metrics(summary, trace=false) {
   return `<div class="metric-grid"><div class="metric"><span class="metric-label">${trace?'流程记录':'匹配日志'} <span>≡</span></span><span class="metric-value">${number(summary.total)}<small>条</small></span></div><div class="metric"><span class="metric-label">命中节点 <span>▦</span></span><span class="metric-value">${number(summary.nodes)}<small>Node / ${number(summary.pods)} Pod</small></span></div><div class="metric"><span class="metric-label">来源文件 <span>▤</span></span><span class="metric-value">${number(summary.files)}<small>份</small></span></div><div class="metric error"><span class="metric-label">异常记录 <span>!</span></span><span class="metric-value">${number(summary.errors)}<small>ERROR / HTTP ≥400</small></span></div></div>`;
@@ -229,13 +235,14 @@ async function runSearch(page=1, reuse=false) {
   const serial = ++state.searchSerial;
   if (!reuse) state.lastSearch=searchParams();
   const snapshot = {...state.lastSearch};
-  const button=$('#searchForm button[type="submit"]'); button.disabled=true;
+  const button=$('#searchForm button[type="submit"]'); button.disabled=true;button.textContent='正在搜索…';
+  const activity=$('#searchActivity');activity.hidden=false;activity.textContent=state.datasets.find(d=>d.id===snapshot.dataset)?.storage_mode==='direct'?'正在扫描所选目录的文本及压缩日志，按筛选范围汇总全部命中…':'正在查询日志索引…';
   try {
     const result=await api('/api/search?'+paramsURL({...snapshot,page}));
     if (serial !== state.searchSerial || snapshot.dataset !== state.dataset) return;
     state.page=page; renderResults(result);
   } catch(error) { toast(error.message); }
-  finally { button.disabled=false; }
+  finally { if(serial===state.searchSerial){activity.hidden=true;button.disabled=false;button.innerHTML='搜索日志 <span>↵</span>';} }
 }
 async function runTrace(page=1,reuse=false) {
   if (!needDataset()) return;
@@ -243,12 +250,13 @@ async function runTrace(page=1,reuse=false) {
   const serial=++state.traceSerial;
   if (!reuse) {state.lastTrace={dataset:state.dataset,trace};saveUI();}
   const snapshot={...state.lastTrace}; const button=$('#traceForm button'); button.disabled=true;
+  const activity=$('#traceActivity');activity.hidden=false;activity.textContent='正在检索完整流水号，汇总跨节点时间线…';
   try {
     const result=await api('/api/search?'+paramsURL({...snapshot,page}));
     if (serial!==state.traceSerial || snapshot.dataset!==state.dataset) return;
     state.tracePage=page; renderResults(result,true);
   } catch(error) { toast(error.message); }
-  finally { button.disabled=false; }
+  finally { if(serial===state.traceSerial){activity.hidden=true;button.disabled=false;} }
 }
 function localInput(ms) { return new Date(ms + 8*3600000).toISOString().slice(0,23).replace('T',' '); }
 function correlationBanner(row, windowSeconds, sameThread) {
@@ -268,15 +276,15 @@ async function correlate(row, seconds=5, sameThread=false) {
 function renderFiles() {
   if (!state.dataset) return empty($('#fileList'),'还没有日志文件','导入日志包后，这里将显示 Node、Pod、文件名与完整来源。',true);
   const query=$('#fileSearch').value.toLowerCase();
-  const files=state.files.filter(f=>[f.source,f.pod,f.node,f.kind].join(' ').toLowerCase().includes(query));
-  $('#fileList').innerHTML=files.map(f=>`<article class="file-card"><div class="file-card-header"><span class="log-kind">${escapeHTML(f.kind)}</span><strong>${escapeHTML(f.filename)}</strong><span class="badge">${number(f.records)} 条</span><button class="text-button" data-action="file" data-file="${f.id}">搜索此文件 →</button></div><div class="file-details"><span>Node：${escapeHTML(f.node)}</span><span>Pod：${escapeHTML(f.namespace+'/'+f.pod)}</span><span>Service：${escapeHTML(f.service)}</span></div><p class="source-path">${escapeHTML(f.source)}</p></article>`).join('');
+  const files=state.files.filter(f=>[f.source,f.pod,f.node,f.kind,f.logical_filename].join(' ').toLowerCase().includes(query));
+  $('#fileList').innerHTML=files.map(f=>`<article class="file-card"><div class="file-card-header"><span class="log-kind">${escapeHTML(f.kind)}</span><strong>${escapeHTML(f.filename)}</strong><span class="badge">${state.datasets.find(d=>d.id===state.dataset)?.storage_mode==='direct'?'按需搜索':number(f.records)+' 条'}</span><button class="text-button" data-action="file" data-file="${f.id}">搜索此文件 →</button></div><div class="file-details"><span>Node：${escapeHTML(f.node)}</span><span>Pod：${escapeHTML(f.namespace+'/'+f.pod)}</span><span>Service：${escapeHTML(f.service)}</span><span>日志文件：${escapeHTML(f.logical_filename||f.filename)}</span></div><p class="source-path">${escapeHTML(f.source)}</p></article>`).join('');
   if(!files.length) empty($('#fileList'),'没有匹配的文件','调整文件名、Pod 或压缩包搜索词。');
 }
 async function openContext(row) {
   $('#contextSource').textContent=row.source; $('#contextBody').textContent='正在读取上下文…'; $('#contextDialog').showModal();
   try {
-    const records=await api('/api/context?id='+row.id);
-    $('#contextBody').innerHTML=records.map(r=>`<div class="context-item ${r.id===row.id?'focus':''}"><small>L${r.line}–${r.end_line}${r.id===row.id?' · 当前命中':''}</small><pre class="log-content">${escapeHTML(r.raw)}</pre></div>`).join('');
+    const records=await api('/api/context?id='+encodeURIComponent(row.id));
+    $('#contextBody').innerHTML=records.map(r=>`<div class="context-item ${String(r.id)===String(row.id)?'focus':''}"><small>L${r.line}–${r.end_line}${String(r.id)===String(row.id)?' · 当前命中':''}</small><pre class="log-content">${escapeHTML(r.raw)}</pre></div>`).join('');
   } catch(error) { $('#contextBody').textContent=error.message; }
 }
 function openUpload() { $('#uploadDialog').showModal(); }
@@ -349,7 +357,7 @@ async function openCollector() {
     await loadCollectorEnvironments(savedUI.collector?.environment||$('#collectEnvironment').value);
     const capability=await api('/api/collector/capability');
     $('#collectorCapability').textContent=capability.available
-      ? `${capability.script} 已就绪；下载后扫描目录，确认导入范围后才建立索引。`
+      ? `${capability.script} 已就绪；下载后扫描目录，确认范围后可免建索引直接搜索。`
       : capability.reason;
     $('#collectSubmit').disabled=!capability.available;
   }catch(error){$('#collectorCapability').textContent=error.message;$('#collectSubmit').disabled=true;}
@@ -362,13 +370,14 @@ function renderCollection(job){
     const elapsed=Number(job.elapsed_seconds||0);
     showProgress(status,'平台正在生成并下载 ZIP',`${scope} · 已等待 ${formatDuration(elapsed)} · ${job.message}`);
   }else if(job.state==='scanning'){
-    showProgress(status,'ZIP 已下载，正在扫描目录',`${scope} · 确认目录和识别字段后才建立索引`);
+    showProgress(status,'ZIP 已下载，正在扫描目录',`${scope} · 确认目录和识别字段后选择搜索方式`);
   }else if(job.state==='review'){
     showProgress(status,'ZIP 目录已就绪，等待确认',`${scope} · 请在导入确认页选择需要的目录和日志文件`,100,'success');
   }else if(job.state==='importing'){
     const p=job.progress||{};
-    showProgress(status,'ZIP 已下载，正在解析并建立索引',`${scope} · ${number(p.files)} 个文件 · ${number(p.records)} 条记录 · ${formatBytes(p.bytes)} · ${number(p.records_per_second)} 条/秒`);
-  }else if(job.state==='ready') showProgress(status,'采集和索引已完成',`${scope} · ${job.message}`,100,'success');
+    if(job.storage_mode==='direct'||p.stage==='preparing_direct')showProgress(status,'ZIP 已下载，正在准备直接搜索',`${scope} · ${number(p.files)} 个文件 · ${formatBytes(p.bytes)} · 不建立全文索引`);
+    else showProgress(status,'ZIP 已下载，正在解析并建立索引',`${scope} · ${number(p.files)} 个文件 · ${number(p.records)} 条记录 · ${formatBytes(p.bytes)} · ${number(p.records_per_second)} 条/秒`);
+  }else if(job.state==='ready') showProgress(status,'采集和导入已完成',`${scope} · ${job.message}`,100,'success');
   else showProgress(status,'采集失败',`${scope} · ${job.message}`,100,'danger');
 }
 function formatDuration(seconds){
@@ -417,7 +426,7 @@ function openDeleteDataset() {
   if(!dataset)return toast('请先选择要删除的日志包');
   $('#deleteDialog').dataset.id=dataset.id;
   $('#compactAfterDelete').checked=false;
-  $('#deleteDatasetInfo').textContent=`${dataset.name} · ${number(dataset.records)} 条记录 · 原始 ZIP ${formatBytes(dataset.archive_bytes)}`;
+  $('#deleteDatasetInfo').textContent=`${dataset.name} · ${dataset.storage_mode==='direct'?'免建索引 · '+number(dataset.files)+' 份文件':number(dataset.records)+' 条记录'} · 原始 ZIP ${formatBytes(dataset.archive_bytes)}`;
   $('#deleteDialog').showModal();
 }
 let selectedFile;
@@ -435,7 +444,7 @@ async function upload(file) {
       xhr.onload=()=>{try{const r=JSON.parse(xhr.responseText); xhr.status>=200&&xhr.status<300?resolve(r):reject(new Error(r.error||'上传失败'));}catch{reject(new Error('上传响应异常'));}};
       xhr.onerror=()=>reject(new Error('上传失败，请检查本地服务是否仍在运行')); xhr.send(file);
     });
-    $('#uploadDialog').close(); $('#uploadProgress').innerHTML=''; toast('上传完成，正在扫描目录；确认后才建立索引');
+    $('#uploadDialog').close(); $('#uploadProgress').innerHTML=''; toast('上传完成，正在扫描目录；确认后可直接搜索');
     void refreshDatasets().catch(()=>{});
     window.LogScopeImports?.open(result.id);
   }catch(error){showProgress($('#uploadProgress'),'上传失败',error.message,100,'danger');}
@@ -474,7 +483,7 @@ $('#searchForm').addEventListener('submit',e=>{e.preventDefault();runSearch();})
 $('#traceForm').addEventListener('submit',e=>{e.preventDefault();runTrace();});
 $('#dataset').addEventListener('change',async()=>{state.dataset=$('#dataset').value;state.files=[];saveUI();try{await refreshDatasets(state.dataset);}catch(error){toast(error.message);}});
 $('#refresh').addEventListener('click',()=>refreshDatasets().catch(e=>toast(e.message)));
-for(const id of ['node','pod','service','kind'])$('#'+id).addEventListener('change',updateFilters);
+for(const id of ['node','pod','service','kind','logicalFilename'])$('#'+id).addEventListener('change',updateFilters);
 $('#resetFilters').addEventListener('click',()=>{$('#searchForm').reset();state.correlation=null;$('#correlation').hidden=true;updateFilters();saveUI();});
 $('#searchForm').addEventListener('input',saveUI);$('#searchForm').addEventListener('change',saveUI);
 $('#advanced').addEventListener('toggle',saveUI);
@@ -510,14 +519,14 @@ $$('.close').forEach(button=>button.addEventListener('click',()=>button.closest(
 document.addEventListener('keydown',e=>{if((e.ctrlKey||e.metaKey)&&e.key.toLowerCase()==='k'){e.preventDefault();setView('search');$('#query').focus();}});
 document.addEventListener('click',async e=>{
   const button=e.target.closest('[data-action]'); if(!button)return;
-  const row=state.rows.get(Number(button.dataset.id)); const action=button.dataset.action;
+  const row=state.rows.get(button.dataset.id); const action=button.dataset.action;
   try {
     if(action==='upload')openUpload();
     if(action==='context')await openContext(row);
     if(action==='verify'){
       $('#contextSource').textContent=row.source;$('#contextBody').textContent='正在回读原始压缩包，请稍候…';$('#contextDialog').showModal();
-      const result=await api('/api/verify?id='+row.id);
-      $('#contextBody').innerHTML='<div class="notice">'+escapeHTML(result.available?(result.verified?'核验通过：原始文件对应行与索引原文一致。':'核验不一致：请检查原始包，以下展示回读原文。'):result.reason)+'</div>'+(result.available?'<pre class="log-content">'+escapeHTML(result.raw)+'</pre>':'');
+      const result=await api('/api/verify?id='+encodeURIComponent(row.id));
+      $('#contextBody').innerHTML='<div class="notice">'+escapeHTML(result.available?(result.verified?'核验通过：原始文件对应行与搜索原文一致。':'核验不一致：请检查原始包，以下展示回读原文。'):result.reason)+'</div>'+(result.available?'<pre class="log-content">'+escapeHTML(result.raw)+'</pre>':'');
     }
     if(action==='correlate')await correlate(row);
     if(action==='request-key'){setView('search');$('#searchForm').reset();updateFilters();$('#requestKey').value=row.route_id||row.request_id;$('#advanced').open=true;state.correlation=null;$('#correlation').hidden=true;await runSearch();}
@@ -541,7 +550,7 @@ document.addEventListener('click',async e=>{
 for (const element of $('#searchForm').elements) {
   const key = element.name || element.id;
   if (savedUI.search?.[key] === undefined) continue;
-  if (['node','pod','service','kind'].includes(key)) {
+  if (['node','pod','service','kind','logical_filename'].includes(key)) {
     const value = String(savedUI.search[key] || '');
     if (value) element.add(new Option(value, value));
     element.value = value;
@@ -571,7 +580,7 @@ document.addEventListener('logscope:datasets', event => {
   if(lastCollectionJob?.dataset_id&&['review','importing'].includes(lastCollectionJob.state)){
     const row=event.detail?.find(dataset=>dataset.id===lastCollectionJob.dataset_id);
     if(!row||['expired','deleting'].includes(row.state)){lastCollectionJob=null;$('#collectionStatus').hidden=true;}
-    else if(['review','importing','ready','failed'].includes(row.state))renderCollection({...lastCollectionJob,state:row.state,progress:row.progress,message:row.state==='ready'?'目录已确认，索引建立完成。':row.error||lastCollectionJob.message});
+    else if(['review','importing','ready','failed'].includes(row.state))renderCollection({...lastCollectionJob,state:row.state,progress:row.progress,storage_mode:row.storage_mode,message:row.state==='ready'?'目录已确认，日志已可搜索。':row.error||lastCollectionJob.message});
   }
 });
 const initialCollectionJob=localStorage.getItem(COLLECT_JOB_KEY);if(initialCollectionJob)pollCollection(initialCollectionJob);

@@ -137,6 +137,8 @@ class ImportPlans:
             plan = scan_archive(archive, row['name'], encoding=settings['encoding'], progress=progress)
             plan.update(id=identifier, name=row['name'], revision=uuid.uuid4().hex, scan_encoding=settings['encoding'],
                         **{key: settings[key] for key in ('encoding', 'offset', 'unit')})
+            if settings.get('storage_mode'):
+                plan['storage_mode'] = settings['storage_mode']
             with self.store.lifecycle_lock:
                 current = self._row(identifier)
                 if current['state'] != 'scanning':
@@ -164,6 +166,7 @@ class ImportPlans:
                         revision=plan['revision'], encoding=plan.get('encoding', 'auto'),
                         scan_encoding=plan.get('scan_encoding', plan.get('encoding', 'auto')),
                         offset=plan.get('offset', '+0800'), unit=plan.get('unit', 'ms'),
+                        storage_mode=plan.get('storage_mode'),
                         groups=copy.deepcopy(plan['groups']), warnings=copy.deepcopy(plan['warnings']),
                         progress=copy.deepcopy(self.store.progress.get(identifier)))
 
@@ -182,10 +185,13 @@ class ImportPlans:
         encoding = body.get('encoding', plan.get('encoding', 'auto'))
         offset = body.get('offset', plan.get('offset', '+0800'))
         unit = body.get('unit', plan.get('unit', 'ms'))
+        mode = body.get('storage_mode', plan.get('storage_mode', 'indexed'))
+        if mode not in ('direct', 'indexed'):
+            raise ValueError('搜索模式应为 direct（免建索引）或 indexed（全文索引）')
         self.store.validate_import_options(encoding, offset, unit)
         scan_encoding = plan.get('scan_encoding', plan.get('encoding', 'auto'))
         edited = validate_edits(plan, body.get('groups', []))
-        edited.update(encoding=encoding, scan_encoding=scan_encoding, offset=offset, unit=unit,
+        edited.update(encoding=encoding, scan_encoding=scan_encoding, offset=offset, unit=unit, storage_mode=mode,
                       revision=uuid.uuid4().hex)
         return row, edited
 
@@ -228,14 +234,21 @@ class ImportPlans:
         self._validate_selection(plan)
         self._write(identifier, plan)
         with self.store.connect() as db:
-            db.execute("UPDATE datasets SET state='importing',error='' WHERE id=?", (identifier,))
+            db.execute("UPDATE datasets SET state='importing',error='',storage_mode=?,encoding=?,offset=?,unit=? WHERE id=?",
+                       (plan['storage_mode'], plan['encoding'], plan['offset'], plan['unit'], identifier))
         try:
-            self.store.pool.submit(self.store.ingest, identifier, self._archive(identifier), row['name'],
-                                   plan['encoding'], plan['offset'], plan['unit'], plan=plan, keep_archive=True)
+            if plan['storage_mode'] == 'direct':
+                self.store.progress[identifier] = dict(stage='preparing_direct', files=0, records=0, bytes=0,
+                                                       current='等待展开 ZIP 日志文件，不建立全文索引')
+                self.store.pool.submit(self.store.direct.prepare, identifier, self._archive(identifier), row['name'],
+                                       plan['encoding'], plan['offset'], plan['unit'], plan)
+            else:
+                self.store.pool.submit(self.store.ingest, identifier, self._archive(identifier), row['name'],
+                                       plan['encoding'], plan['offset'], plan['unit'], plan=plan, keep_archive=True)
         except Exception as exc:
-            self._mark_failed(identifier, '无法安排索引导入：' + str(exc))
-            raise ValueError('无法安排索引导入，原始 ZIP 和已保存规则均保留；可重新确认') from exc
-        return dict(id=identifier, state='importing')
+            self._mark_failed(identifier, '无法安排日志准备：' + str(exc))
+            raise ValueError('无法安排日志准备，原始 ZIP 和已保存规则均保留；可重新确认') from exc
+        return dict(id=identifier, state='importing', storage_mode=plan['storage_mode'])
 
     @dataset_lifecycle
     def rescan(self, identifier):
@@ -249,6 +262,8 @@ class ImportPlans:
             settings = {}
         plan = self._empty(identifier, row['name'], settings.get('encoding', 'auto'),
                            settings.get('offset', '+0800'), settings.get('unit', 'ms'))
+        if settings.get('storage_mode'):
+            plan['storage_mode'] = settings['storage_mode']
         self.store.validate_import_options(plan['encoding'], plan['offset'], plan['unit'])
         self._write(identifier, plan)
         with self.store.connect() as db:

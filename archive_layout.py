@@ -16,6 +16,8 @@ import re
 import tempfile
 import zipfile
 
+from log_names import log_kind
+
 
 DEFAULT_PATTERNS = '*.log*,*.txt*,*.out*,*.jsonl*,messages*,syslog*,stdout*,stderr*'
 MAX_ENTRIES = 100000
@@ -51,7 +53,7 @@ def legacy_meta(name, chain):
     filename = parts[-1]
     if '.log' not in filename.lower():
         return None
-    kind = re.split(r'[.\-_](?=\d)|\.log', filename, maxsplit=1, flags=re.I)[0]
+    kind = log_kind(filename)
     return dict(node=PurePosixPath(chain[1] if len(chain) > 1 else chain[0]).stem,
                 namespace=namespace, pod=pod, service=service, kind=kind,
                 filename=filename, archive=' → '.join(chain), path=name,
@@ -68,9 +70,7 @@ def _directory(name):
 
 
 def _kind(name):
-    filename = PurePosixPath(name.replace('\\', '/')).name
-    kind = re.split(r'[.\-_](?=\d)|\.(?:log|txt|out|jsonl)(?:\b|\.)', filename, maxsplit=1, flags=re.I)[0]
-    return re.sub(r'\.gz$', '', kind, flags=re.I)
+    return log_kind(name)
 
 
 def infer_meta(name, chain):

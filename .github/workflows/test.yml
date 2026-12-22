@@ -28,3 +28,5 @@ jobs:
       - run: node --check dist/retention.js
       - run: python -m py_compile ai_client.py chat_engine.py chat_projects.py
       - run: python -m py_compile retention.py index_retention.py
+      - run: python -m py_compile direct_search.py log_names.py
+      - run: node --check tests/direct_search_browser.cjs

@@ -121,3 +121,10 @@
   .layout-toolbar select{flex-basis:100%}
 }
 @media(prefers-reduced-motion:reduce){.layout-group{transition:none}}
+
+/* Search mode is selected before any expensive indexing starts. */
+.layout-mode{display:grid;grid-template-columns:minmax(220px,1fr) 2fr;align-items:center;gap:16px;padding:16px;margin:0 0 16px;border:1px solid #bad4f8;border-radius:10px;background:#eff6ff}
+.layout-mode label{font-size:.85rem;font-weight:600;color:#244d83;gap:8px}.layout-mode select{font-size:.85rem;height:42px;background:white}.layout-mode p{margin:0;font-size:.8rem;line-height:1.8;color:#4b678c}
+.search-activity{padding:12px 16px;margin:0 0 16px;border:1px solid #cbdcf6;border-radius:8px;background:#eef5ff;color:#315b91;font-size:13px;line-height:1.7}
+.search-activity[hidden]{display:none}
+@media(max-width:640px){.layout-mode{grid-template-columns:1fr;gap:10px;padding:13px}.layout-mode select{font-size:16px}}

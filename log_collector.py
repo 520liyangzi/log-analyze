@@ -160,7 +160,7 @@ class LogCollector:
             staged = None
             with self.lock:
                 self.jobs[identifier].update(state='scanning' if options['review'] else 'importing', dataset_id=dataset,
-                                             message=f'已下载 {archive.name}，正在扫描目录，确认后再建立索引…' if options['review']
+                                             message=f'已下载 {archive.name}，正在扫描目录，确认后可免建索引搜索…' if options['review']
                                              else f'已下载 {archive.name}，正在解析并建立索引…', output=safe_output)
         except Exception as exc:
             with self.lock:
@@ -182,26 +182,30 @@ class LogCollector:
         if job['state'] in ('scanning', 'review', 'importing', 'failed') and job['dataset_id']:
             dataset = next((item for item in self.store.datasets() if item['id'] == job['dataset_id']), None)
             if dataset:
+                direct = dataset.get('storage_mode') == 'direct'
+                job['storage_mode'] = dataset.get('storage_mode', 'indexed')
                 if dataset['state'] == 'ready':
-                    job.update(state='ready', message=f'采集并导入完成：{dataset["records"]:,} 条日志')
+                    job.update(state='ready', message=(f'采集完成：{dataset["files"]:,} 份文件可直接搜索（免建索引）'
+                                                      if direct else f'采集并导入完成：{dataset["records"]:,} 条日志'))
                 elif dataset['state'] == 'scanning':
-                    job.update(state='scanning', message='ZIP 已下载，正在扫描目录和读取样例；确认后才建立索引',
+                    job.update(state='scanning', message='ZIP 已下载，正在扫描目录和读取样例；随后可选择免建索引搜索',
                                progress=dataset.get('progress'))
                 elif dataset['state'] == 'review':
-                    job.update(state='review', message='ZIP 已下载，请确认目录和日志文件，再开始建立索引')
+                    job.update(state='review', message='ZIP 已下载，请确认目录、日志文件和搜索方式')
                 elif dataset['state'] == 'failed':
                     job.update(state='failed', message='ZIP 已下载，但导入失败：' + dataset.get('error', '未知错误'))
                 elif dataset.get('progress'):
                     progress = dataset['progress']
                     job['state'] = dataset['state']
                     job['progress'] = progress
-                    job['message'] = f'正在建立索引：{progress.get("files", 0):,} 个文件、{progress.get("records", 0):,} 条记录'
+                    job['message'] = (f'正在准备直接搜索：已展开 {progress.get("files", 0):,} 份文件，不建立索引'
+                                      if direct else f'正在建立索引：{progress.get("files", 0):,} 个文件、{progress.get("records", 0):,} 条记录')
                 else:
-                    job.update(state=dataset['state'], message='目录已确认，正在等待建立索引')
+                    job.update(state=dataset['state'], message='目录已确认，正在等待准备直接搜索文件' if direct else '目录已确认，正在等待建立索引')
             else:
                 job.update(state='failed', message='该采集日志包已删除')
             with self.lock:
-                self.jobs[identifier].update(state=job['state'], message=job['message'])
+                self.jobs[identifier].update(state=job['state'], message=job['message'], storage_mode=job.get('storage_mode', 'indexed'))
         try:
             created = dt.datetime.fromisoformat(job['created'])
             job['elapsed_seconds'] = max(0, round((dt.datetime.now(dt.timezone.utc) - created).total_seconds()))
